@@ -101,6 +101,25 @@ const initDb = async () => {
         raw_data JSONB
       );
 
+      CREATE TABLE IF NOT EXISTS audit_logs (
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER,
+        user_email TEXT NOT NULL,
+        user_role TEXT,
+        action TEXT NOT NULL,
+        entity_type TEXT NOT NULL,
+        entity_id TEXT,
+        details TEXT,
+        metadata JSONB,
+        ip_address TEXT,
+        user_agent TEXT,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs (created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_audit_logs_user_email ON audit_logs (user_email);
+      CREATE INDEX IF NOT EXISTS idx_audit_logs_entity_type ON audit_logs (entity_type);
+
       INSERT INTO settings (key, value) VALUES ('cover_photo', '/uploads/default-cover.jpg') ON CONFLICT DO NOTHING;
       INSERT INTO settings (key, value) VALUES ('logo_url', 'https://iteraimacidadao.rr.gov.br/cadastrousuarioexterno/include/images/marca/logo_iteraima.png') ON CONFLICT DO NOTHING;
       INSERT INTO settings (key, value) VALUES ('favicon_url', 'https://iteraimacidadao.rr.gov.br/cadastrousuarioexterno/include/images/marca/logo_iteraima.png') ON CONFLICT DO NOTHING;
@@ -203,15 +222,130 @@ async function startServer() {
     });
   };
 
+  // Audit Log Helper & In-Memory Fallback (used only if DB is unavailable)
+  interface AuditLogRecord {
+    id: number;
+    user_id: number | null;
+    user_email: string;
+    user_role: string | null;
+    action: string;
+    entity_type: string;
+    entity_id: string | null;
+    details: string;
+    metadata: Record<string, any> | null;
+    ip_address: string;
+    user_agent: string;
+    created_at: string;
+  }
+
+  let auditLogsFallback: AuditLogRecord[] = [];
+  let auditLogSeq = 1;
+
+  const getClientIp = (req: any): string => {
+    if (!req) return 'sistema';
+    const forwarded = req.headers?.['x-forwarded-for'];
+    if (typeof forwarded === 'string' && forwarded.length > 0) {
+      return forwarded.split(',')[0].trim();
+    }
+    return req.ip || req.socket?.remoteAddress || 'desconhecido';
+  };
+
+  const recordAuditLog = async (params: {
+    req?: any;
+    userId?: number | null;
+    userEmail: string;
+    userRole?: string | null;
+    action: string;
+    entityType: string;
+    entityId?: string | number | null;
+    details: string;
+    metadata?: Record<string, any> | null;
+  }) => {
+    const ipAddress = getClientIp(params.req);
+    const userAgent = params.req?.headers?.['user-agent']
+      ? String(params.req.headers['user-agent']).slice(0, 300)
+      : 'desconhecido';
+    const entityIdStr = params.entityId !== undefined && params.entityId !== null ? String(params.entityId) : null;
+    const metadataJson = params.metadata ? JSON.stringify(params.metadata) : null;
+
+    try {
+      const { rows } = await pool.query(
+        `INSERT INTO audit_logs (
+          user_id, user_email, user_role, action, entity_type, entity_id, details, metadata, ip_address, user_agent
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+        RETURNING *`,
+        [
+          params.userId ?? null,
+          params.userEmail,
+          params.userRole ?? null,
+          params.action,
+          params.entityType,
+          entityIdStr,
+          params.details,
+          metadataJson,
+          ipAddress,
+          userAgent
+        ]
+      );
+      if (rows[0]) {
+        const saved = rows[0];
+        auditLogsFallback = [
+          {
+            id: saved.id,
+            user_id: saved.user_id,
+            user_email: saved.user_email,
+            user_role: saved.user_role,
+            action: saved.action,
+            entity_type: saved.entity_type,
+            entity_id: saved.entity_id,
+            details: saved.details,
+            metadata: saved.metadata,
+            ip_address: saved.ip_address,
+            user_agent: saved.user_agent,
+            created_at: new Date(saved.created_at).toISOString()
+          },
+          ...auditLogsFallback.slice(0, 499)
+        ];
+      }
+    } catch (err: any) {
+      // Fallback em memória se o banco estiver indisponível
+      const fallbackItem: AuditLogRecord = {
+        id: auditLogSeq++,
+        user_id: params.userId ?? null,
+        user_email: params.userEmail,
+        user_role: params.userRole ?? null,
+        action: params.action,
+        entity_type: params.entityType,
+        entity_id: entityIdStr,
+        details: params.details,
+        metadata: params.metadata ?? null,
+        ip_address: ipAddress,
+        user_agent: userAgent,
+        created_at: new Date().toISOString()
+      };
+      auditLogsFallback = [fallbackItem, ...auditLogsFallback.slice(0, 499)];
+    }
+  };
+
   // API Routes
   app.post("/api/register", async (req, res) => {
     const { email, password } = req.body;
     try {
       const hashedPassword = bcrypt.hashSync(password, 10);
-      await pool.query(
-        "INSERT INTO users (email, password, role) VALUES ($1, $2, $3)",
+      const { rows } = await pool.query(
+        "INSERT INTO users (email, password, role) VALUES ($1, $2, $3) RETURNING id",
         [email, hashedPassword, "pending"]
       );
+      await recordAuditLog({
+        req,
+        userId: rows[0]?.id ?? null,
+        userEmail: String(email || 'desconhecido'),
+        userRole: 'pending',
+        action: 'CADASTRO_USUARIO',
+        entityType: 'usuario',
+        entityId: rows[0]?.id ?? null,
+        details: `Solicitação de novo cadastro realizada para ${email} (aguardando aprovação).`
+      });
       res.json({ message: "Cadastro realizado, aguarde aprovação" });
     } catch (err) {
       res.status(500).json({ message: "Erro ao realizar cadastro" });
@@ -226,16 +360,60 @@ async function startServer() {
 
       if (user && bcrypt.compareSync(password, user.password)) {
         if (user.role === 'pending') {
+          await recordAuditLog({
+            req,
+            userId: user.id,
+            userEmail: user.email,
+            userRole: user.role,
+            action: 'LOGIN_BLOQUEADO',
+            entityType: 'auth',
+            entityId: user.id,
+            details: `Tentativa de acesso com conta pendente de aprovação (${user.email}).`
+          });
           return res.status(403).json({ message: "Sua conta está aguardando aprovação" });
         }
         const token = jwt.sign({ id: user.id, email: user.email, role: user.role }, JWT_SECRET);
-        res.json({ token, user: { email: user.email, role: user.role } });
+        await recordAuditLog({
+          req,
+          userId: user.id,
+          userEmail: user.email,
+          userRole: user.role,
+          action: 'LOGIN',
+          entityType: 'auth',
+          entityId: user.id,
+          details: `Login realizado com sucesso no painel administrativo (Perfil: ${user.role}).`
+        });
+        res.json({ token, user: { id: user.id, email: user.email, role: user.role } });
       } else {
+        await recordAuditLog({
+          req,
+          userId: user?.id ?? null,
+          userEmail: String(email || 'desconhecido'),
+          userRole: user?.role ?? 'desconhecido',
+          action: 'LOGIN_FALHA',
+          entityType: 'auth',
+          entityId: user?.id ?? null,
+          details: `Tentativa de login com e-mail ou senha inválidos para ${email || 'não informado'}.`
+        });
         res.status(401).json({ message: "Credenciais inválidas" });
       }
     } catch (err) {
       res.status(500).json({ message: "Erro no servidor" });
     }
+  });
+
+  app.post("/api/logout", authenticateToken, async (req: any, res) => {
+    await recordAuditLog({
+      req,
+      userId: req.user.id,
+      userEmail: req.user.email,
+      userRole: req.user.role,
+      action: 'LOGOUT',
+      entityType: 'auth',
+      entityId: req.user.id,
+      details: `Sessão encerrada pelo usuário ${req.user.email}.`
+    });
+    res.json({ message: "Logout registrado" });
   });
 
   app.get("/api/users", authenticateToken, async (req: any, res) => {
@@ -262,7 +440,20 @@ async function startServer() {
     if (req.user.role !== 'admin') return res.sendStatus(403);
     const { id, role } = req.body;
     try {
+      const { rows: prevRows } = await pool.query("SELECT email, role FROM users WHERE id = $1", [id]);
+      const targetUser = prevRows[0];
       await pool.query("UPDATE users SET role = $1 WHERE id = $2", [role, id]);
+      await recordAuditLog({
+        req,
+        userId: req.user.id,
+        userEmail: req.user.email,
+        userRole: req.user.role,
+        action: 'ALTERAR_PERMISSAO_USUARIO',
+        entityType: 'usuario',
+        entityId: id,
+        details: `Usuário ${targetUser?.email || `ID ${id}`} alterado de '${targetUser?.role || '?'}' para '${role}'.`,
+        metadata: { targetEmail: targetUser?.email, previousRole: targetUser?.role, newRole: role }
+      });
       res.json({ message: "Usuário aprovado" });
     } catch (err) {
       res.status(500).json({ message: "Erro ao aprovar usuário" });
@@ -273,7 +464,20 @@ async function startServer() {
     if (req.user.role !== 'admin') return res.sendStatus(403);
     const { id } = req.body;
     try {
+      const { rows: prevRows } = await pool.query("SELECT email, role FROM users WHERE id = $1", [id]);
+      const targetUser = prevRows[0];
       await pool.query("DELETE FROM users WHERE id = $1", [id]);
+      await recordAuditLog({
+        req,
+        userId: req.user.id,
+        userEmail: req.user.email,
+        userRole: req.user.role,
+        action: 'REMOVER_USUARIO',
+        entityType: 'usuario',
+        entityId: id,
+        details: `Usuário ${targetUser?.email || `ID ${id}`} (${targetUser?.role || '?'}) foi rejeitado/removido.`,
+        metadata: { targetEmail: targetUser?.email, previousRole: targetUser?.role }
+      });
       res.json({ message: "Usuário rejeitado" });
     } catch (err) {
       res.status(500).json({ message: "Erro ao rejeitar usuário" });
@@ -289,6 +493,16 @@ async function startServer() {
       if (user && bcrypt.compareSync(currentPassword, user.password)) {
         const hashedPassword = bcrypt.hashSync(newPassword, 10);
         await pool.query("UPDATE users SET password = $1 WHERE id = $2", [hashedPassword, req.user.id]);
+        await recordAuditLog({
+          req,
+          userId: req.user.id,
+          userEmail: req.user.email,
+          userRole: req.user.role,
+          action: 'ALTERAR_SENHA',
+          entityType: 'auth',
+          entityId: req.user.id,
+          details: `Senha da conta ${req.user.email} alterada pelo próprio usuário.`
+        });
         res.json({ message: "Senha alterada com sucesso" });
       } else {
         res.status(400).json({ message: "Senha atual incorreta" });
@@ -312,6 +526,17 @@ async function startServer() {
     const { url } = req.body;
     try {
       await pool.query("INSERT INTO settings (key, value) VALUES ('cover_photo', $1) ON CONFLICT (key) DO UPDATE SET value = $1", [url]);
+      await recordAuditLog({
+        req,
+        userId: req.user.id,
+        userEmail: req.user.email,
+        userRole: req.user.role,
+        action: 'ATUALIZAR_CAPA',
+        entityType: 'configuracao',
+        entityId: 'cover_photo',
+        details: `Foto de capa do portal atualizada.`,
+        metadata: { url }
+      });
       res.json({ message: "Foto de capa atualizada" });
     } catch (err) {
       res.status(500).json({ message: "Erro ao atualizar foto de capa" });
@@ -332,6 +557,17 @@ async function startServer() {
     const { url } = req.body;
     try {
       await pool.query("INSERT INTO settings (key, value) VALUES ('logo_url', $1) ON CONFLICT (key) DO UPDATE SET value = $1", [url]);
+      await recordAuditLog({
+        req,
+        userId: req.user.id,
+        userEmail: req.user.email,
+        userRole: req.user.role,
+        action: 'ATUALIZAR_LOGO',
+        entityType: 'configuracao',
+        entityId: 'logo_url',
+        details: `Logo oficial do portal atualizado.`,
+        metadata: { url }
+      });
       res.json({ message: "Logo atualizado" });
     } catch (err) {
       res.status(500).json({ message: "Erro ao atualizar logo" });
@@ -352,6 +588,17 @@ async function startServer() {
     const { url } = req.body;
     try {
       await pool.query("INSERT INTO settings (key, value) VALUES ('favicon_url', $1) ON CONFLICT (key) DO UPDATE SET value = $1", [url]);
+      await recordAuditLog({
+        req,
+        userId: req.user.id,
+        userEmail: req.user.email,
+        userRole: req.user.role,
+        action: 'ATUALIZAR_FAVICON',
+        entityType: 'configuracao',
+        entityId: 'favicon_url',
+        details: `Favicon do navegador atualizado.`,
+        metadata: { url }
+      });
       res.json({ message: "Favicon atualizado" });
     } catch (err) {
       res.status(500).json({ message: "Erro ao atualizar favicon" });
@@ -516,6 +763,22 @@ async function startServer() {
       if (years) {
         await pool.query("INSERT INTO settings (key, value) VALUES ('available_years', $1) ON CONFLICT (key) DO UPDATE SET value = $1", [JSON.stringify(years)]);
       }
+      const changedSections = [
+        transparencia ? 'Transparência' : null,
+        legislacao ? 'Legislação' : null,
+        years ? 'Anos disponíveis' : null
+      ].filter(Boolean).join(', ');
+      await recordAuditLog({
+        req,
+        userId: req.user.id,
+        userEmail: req.user.email,
+        userRole: req.user.role,
+        action: 'ATUALIZAR_MENUS',
+        entityType: 'configuracao',
+        entityId: 'menu_nodes',
+        details: `Estrutura de categorias/anos do portal atualizada (${changedSections || 'geral'}).`,
+        metadata: { sections: changedSections, yearsCount: Array.isArray(years) ? years.length : undefined }
+      });
       res.json({ message: "Categorias do menu atualizadas com sucesso" });
     } catch (err) {
       res.status(500).json({ message: "Erro ao atualizar categorias do menu" });
@@ -540,6 +803,17 @@ async function startServer() {
         "UPDATE presidencia SET name = $1, photo_url = $2, biography = $3, updated_at = CURRENT_TIMESTAMP WHERE id = 1",
         [name, photo_url, biography]
       );
+      await recordAuditLog({
+        req,
+        userId: req.user.id,
+        userEmail: req.user.email,
+        userRole: req.user.role,
+        action: 'ATUALIZAR_PRESIDENCIA',
+        entityType: 'institucional',
+        entityId: 1,
+        details: `Informações da Presidência atualizadas: ${name}.`,
+        metadata: { name, photo_url }
+      });
       res.json({ message: "Informações da presidência atualizadas" });
     } catch (err) {
       res.status(500).json({ message: "Erro ao atualizar informações da presidência" });
@@ -560,10 +834,21 @@ async function startServer() {
     if (req.user.role !== 'admin' && req.user.role !== 'editor') return res.sendStatus(403);
     const { name, director_name, photo_url } = req.body;
     try {
-      await pool.query(
-        "INSERT INTO diretorias (name, director_name, photo_url) VALUES ($1, $2, $3)",
+      const { rows } = await pool.query(
+        "INSERT INTO diretorias (name, director_name, photo_url) VALUES ($1, $2, $3) RETURNING id",
         [name, director_name, photo_url]
       );
+      await recordAuditLog({
+        req,
+        userId: req.user.id,
+        userEmail: req.user.email,
+        userRole: req.user.role,
+        action: 'ADICIONAR_DIRETORIA',
+        entityType: 'institucional',
+        entityId: rows[0]?.id ?? null,
+        details: `Diretoria adicionada: "${name}" (Diretor(a): ${director_name}).`,
+        metadata: { name, director_name }
+      });
       res.json({ message: "Diretoria adicionada com sucesso" });
     } catch (err) {
       res.status(500).json({ message: "Erro ao adicionar diretoria" });
@@ -573,7 +858,20 @@ async function startServer() {
   app.delete("/api/diretorias/:id", authenticateToken, async (req: any, res) => {
     if (req.user.role !== 'admin' && req.user.role !== 'editor') return res.sendStatus(403);
     try {
+      const { rows: prevRows } = await pool.query("SELECT name, director_name FROM diretorias WHERE id = $1", [req.params.id]);
+      const target = prevRows[0];
       await pool.query("DELETE FROM diretorias WHERE id = $1", [req.params.id]);
+      await recordAuditLog({
+        req,
+        userId: req.user.id,
+        userEmail: req.user.email,
+        userRole: req.user.role,
+        action: 'EXCLUIR_DIRETORIA',
+        entityType: 'institucional',
+        entityId: req.params.id,
+        details: `Diretoria removida: "${target?.name || `ID ${req.params.id}`}" (${target?.director_name || ''}).`,
+        metadata: target || undefined
+      });
       res.json({ message: "Diretoria removida com sucesso" });
     } catch (err) {
       res.status(500).json({ message: "Erro ao remover diretoria" });
@@ -594,10 +892,21 @@ async function startServer() {
     if (req.user.role !== 'admin' && req.user.role !== 'editor') return res.sendStatus(403);
     const { name, photo_url, period } = req.body;
     try {
-      await pool.query(
-        "INSERT INTO galeria_presidentes (name, photo_url, period) VALUES ($1, $2, $3)",
+      const { rows } = await pool.query(
+        "INSERT INTO galeria_presidentes (name, photo_url, period) VALUES ($1, $2, $3) RETURNING id",
         [name, photo_url, period]
       );
+      await recordAuditLog({
+        req,
+        userId: req.user.id,
+        userEmail: req.user.email,
+        userRole: req.user.role,
+        action: 'ADICIONAR_GALERIA',
+        entityType: 'institucional',
+        entityId: rows[0]?.id ?? null,
+        details: `Ex-Presidente adicionado à galeria: "${name}" (Período: ${period}).`,
+        metadata: { name, period }
+      });
       res.json({ message: "Presidente adicionado à galeria" });
     } catch (err) {
       res.status(500).json({ message: "Erro ao adicionar à galeria" });
@@ -607,16 +916,41 @@ async function startServer() {
   app.delete("/api/galeria/:id", authenticateToken, async (req: any, res) => {
     if (req.user.role !== 'admin' && req.user.role !== 'editor') return res.sendStatus(403);
     try {
+      const { rows: prevRows } = await pool.query("SELECT name, period FROM galeria_presidentes WHERE id = $1", [req.params.id]);
+      const target = prevRows[0];
       await pool.query("DELETE FROM galeria_presidentes WHERE id = $1", [req.params.id]);
+      await recordAuditLog({
+        req,
+        userId: req.user.id,
+        userEmail: req.user.email,
+        userRole: req.user.role,
+        action: 'EXCLUIR_GALERIA',
+        entityType: 'institucional',
+        entityId: req.params.id,
+        details: `Ex-Presidente removido da galeria: "${target?.name || `ID ${req.params.id}`}".`,
+        metadata: target || undefined
+      });
       res.json({ message: "Presidente removido da galeria" });
     } catch (err) {
       res.status(500).json({ message: "Erro ao remover da galeria" });
     }
   });
 
-  app.post("/api/upload", authenticateToken, upload.single("file") as any, (req: any, res) => {
+  app.post("/api/upload", authenticateToken, upload.single("file") as any, async (req: any, res) => {
+    if (req.user.role !== 'admin' && req.user.role !== 'editor') return res.sendStatus(403);
     if (!req.file) return res.status(400).json({ message: "Nenhum arquivo enviado" });
     const fileUrl = `/uploads/${req.file.filename}`;
+    await recordAuditLog({
+      req,
+      userId: req.user.id,
+      userEmail: req.user.email,
+      userRole: req.user.role,
+      action: 'UPLOAD_ARQUIVO',
+      entityType: 'arquivo',
+      entityId: req.file.filename,
+      details: `Arquivo enviado: "${req.file.originalname}" (${(req.file.size / 1024).toFixed(1)} KB).`,
+      metadata: { originalName: req.file.originalname, mimeType: req.file.mimetype, size: req.file.size, url: fileUrl }
+    });
     res.json({ url: fileUrl });
   });
 
@@ -630,22 +964,48 @@ async function startServer() {
   });
 
   app.post("/api/news", authenticateToken, async (req: any, res) => {
+    if (req.user.role !== 'admin' && req.user.role !== 'editor') return res.sendStatus(403);
     const { title, content, category, image_url } = req.body;
     try {
       const { rows } = await pool.query(
         "INSERT INTO news (title, content, category, image_url, author_id) VALUES ($1, $2, $3, $4, $5) RETURNING id",
         [title, content, category, image_url, req.user.id]
       );
+      await recordAuditLog({
+        req,
+        userId: req.user.id,
+        userEmail: req.user.email,
+        userRole: req.user.role,
+        action: 'PUBLICAR_NOTICIA',
+        entityType: 'noticia',
+        entityId: rows[0].id,
+        details: `Notícia publicada: "${title}" (Categoria: ${category}).`,
+        metadata: { title, category, image_url }
+      });
       res.json({ id: rows[0].id });
     } catch (error) {
       res.status(500).json({ message: "Erro ao publicar notícia" });
     }
   });
 
-  app.delete("/api/news/:id", authenticateToken, async (req, res) => {
+  app.delete("/api/news/:id", authenticateToken, async (req: any, res) => {
+    if (req.user.role !== 'admin' && req.user.role !== 'editor') return res.sendStatus(403);
     const { id } = req.params;
     try {
+      const { rows: prevRows } = await pool.query("SELECT title, category FROM news WHERE id = $1", [id]);
+      const target = prevRows[0];
       await pool.query("DELETE FROM news WHERE id = $1", [id]);
+      await recordAuditLog({
+        req,
+        userId: req.user.id,
+        userEmail: req.user.email,
+        userRole: req.user.role,
+        action: 'EXCLUIR_NOTICIA',
+        entityType: 'noticia',
+        entityId: id,
+        details: `Notícia excluída: "${target?.title || `ID ${id}`}" (Categoria: ${target?.category || '?'}).`,
+        metadata: target || undefined
+      });
       res.json({ message: "Notícia removida" });
     } catch (err) {
       res.status(500).json({ message: "Erro ao remover notícia" });
@@ -661,6 +1021,17 @@ async function startServer() {
         "UPDATE news SET title = $1, content = $2, category = $3, image_url = $4, updated_at = CURRENT_TIMESTAMP WHERE id = $5",
         [title, content, category, image_url, id]
       );
+      await recordAuditLog({
+        req,
+        userId: req.user.id,
+        userEmail: req.user.email,
+        userRole: req.user.role,
+        action: 'EDITAR_NOTICIA',
+        entityType: 'noticia',
+        entityId: id,
+        details: `Notícia editada (ID ${id}): "${title}" (Categoria: ${category}).`,
+        metadata: { title, category, image_url }
+      });
       res.json({ message: "Notícia atualizada" });
     } catch (err) {
       res.status(500).json({ message: "Erro ao atualizar notícia" });
@@ -769,12 +1140,24 @@ async function startServer() {
   });
 
   app.post("/api/documents", authenticateToken, async (req: any, res) => {
+    if (req.user.role !== 'admin' && req.user.role !== 'editor') return res.sendStatus(403);
     const { name, category, year, month, url } = req.body;
     try {
       const { rows } = await pool.query(
         "INSERT INTO documents (name, category, year, month, url, author_id) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
         [name, category, year, month, url, req.user.id]
       );
+      await recordAuditLog({
+        req,
+        userId: req.user.id,
+        userEmail: req.user.email,
+        userRole: req.user.role,
+        action: 'ENVIAR_DOCUMENTO',
+        entityType: 'documento',
+        entityId: rows[0].id,
+        details: `Documento adicionado: "${name}" (${category} • ${year}${month ? `/${month}` : ''}).`,
+        metadata: { name, category, year, month, url }
+      });
       res.json({ id: rows[0].id });
     } catch (error) {
       res.status(500).json({ message: "Erro ao enviar documento" });
@@ -784,7 +1167,20 @@ async function startServer() {
   app.delete("/api/documents/:id", authenticateToken, async (req: any, res) => {
     if (req.user.role !== 'admin' && req.user.role !== 'editor') return res.sendStatus(403);
     try {
+      const { rows: prevRows } = await pool.query("SELECT name, category, year, month FROM documents WHERE id = $1", [req.params.id]);
+      const target = prevRows[0];
       await pool.query("DELETE FROM documents WHERE id = $1", [req.params.id]);
+      await recordAuditLog({
+        req,
+        userId: req.user.id,
+        userEmail: req.user.email,
+        userRole: req.user.role,
+        action: 'EXCLUIR_DOCUMENTO',
+        entityType: 'documento',
+        entityId: req.params.id,
+        details: `Documento excluído: "${target?.name || `ID ${req.params.id}`}" (${target?.category || '?'} • ${target?.year || '?'}${target?.month ? `/${target.month}` : ''}).`,
+        metadata: target || undefined
+      });
       res.json({ message: "Documento removido com sucesso" });
     } catch (err) {
       res.status(500).json({ message: "Erro ao remover documento" });
@@ -1015,6 +1411,24 @@ async function startServer() {
 
       console.log(`[REGULARIZA] Novos indicadores validados e gravados com sucesso. ID: ${saved.id}`);
 
+      await recordAuditLog({
+        req,
+        userId: null,
+        userEmail: 'sistema@regulariza.rr.gov.br',
+        userRole: 'integracao',
+        action: 'WEBHOOK_REGULARIZA',
+        entityType: 'regulariza',
+        entityId: saved.id,
+        details: `Indicadores recebidos via webhook REGULARIZA (Total emitido: ${saved.total_entregues}).`,
+        metadata: {
+          urbanos: saved.titulos_urbanos_entregues,
+          rurais: saved.titulos_rurais_entregues,
+          autorizacoes: saved.autorizacoes_ocupacao_entregues,
+          termos: saved.termos_ocupacao_entregues,
+          total: saved.total_entregues
+        }
+      });
+
       return res.status(200).json({
         sucesso: true,
         mensagem: "Indicadores validados e armazenados com sucesso.",
@@ -1169,7 +1583,148 @@ async function startServer() {
     };
     indicadoresHistoryCache = [latestIndicadoresCache, ...indicadoresHistoryCache.filter(h => h.id !== latestIndicadoresCache.id).slice(0, 9)];
 
+    await recordAuditLog({
+      req,
+      userId: req.user.id,
+      userEmail: req.user.email,
+      userRole: req.user.role,
+      action: 'SIMULAR_REGULARIZA',
+      entityType: 'regulariza',
+      entityId: savedRow.id,
+      details: `Simulação de indicadores REGULARIZA executada manualmente (Total: ${payload.total_entregues}).`,
+      metadata: payload
+    });
+
     res.json({ message: "Simulação executada com sucesso", registro: savedRow });
+  });
+
+  // ==========================================
+  // REGISTRO DE LOGS DE AUDITORIA (APENAS ADMIN)
+  // ==========================================
+  app.get("/api/admin/logs", authenticateToken, async (req: any, res) => {
+    if (req.user.role !== 'admin') return res.sendStatus(403);
+
+    const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+    const entityType = typeof req.query.entityType === 'string' ? req.query.entityType.trim() : '';
+    const userEmail = typeof req.query.userEmail === 'string' ? req.query.userEmail.trim() : '';
+    const action = typeof req.query.action === 'string' ? req.query.action.trim() : '';
+    const dateFrom = typeof req.query.dateFrom === 'string' ? req.query.dateFrom.trim() : '';
+    const dateTo = typeof req.query.dateTo === 'string' ? req.query.dateTo.trim() : '';
+    const limit = Math.min(Math.max(parseInt(String(req.query.limit || '50'), 10) || 50, 1), 200);
+    const offset = Math.max(parseInt(String(req.query.offset || '0'), 10) || 0, 0);
+
+    try {
+      const conditions: string[] = [];
+      const params: any[] = [];
+      let idx = 1;
+
+      if (search) {
+        conditions.push(`(user_email ILIKE $${idx} OR action ILIKE $${idx} OR details ILIKE $${idx} OR entity_type ILIKE $${idx} OR COALESCE(ip_address, '') ILIKE $${idx})`);
+        params.push(`%${search}%`);
+        idx++;
+      }
+      if (entityType && entityType !== 'ALL') {
+        conditions.push(`entity_type = $${idx}`);
+        params.push(entityType);
+        idx++;
+      }
+      if (userEmail && userEmail !== 'ALL') {
+        conditions.push(`user_email = $${idx}`);
+        params.push(userEmail);
+        idx++;
+      }
+      if (action && action !== 'ALL') {
+        conditions.push(`action = $${idx}`);
+        params.push(action);
+        idx++;
+      }
+      if (dateFrom) {
+        conditions.push(`created_at >= $${idx}::timestamptz`);
+        params.push(`${dateFrom}T00:00:00`);
+        idx++;
+      }
+      if (dateTo) {
+        conditions.push(`created_at <= $${idx}::timestamptz`);
+        params.push(`${dateTo}T23:59:59.999`);
+        idx++;
+      }
+
+      const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+
+      const countRes = await pool.query(`SELECT COUNT(*)::int AS total FROM audit_logs ${whereClause}`, params);
+      const total = countRes.rows[0]?.total || 0;
+
+      const logsRes = await pool.query(
+        `SELECT id, user_id, user_email, user_role, action, entity_type, entity_id, details, metadata, ip_address, user_agent, created_at
+         FROM audit_logs
+         ${whereClause}
+         ORDER BY created_at DESC, id DESC
+         LIMIT $${idx} OFFSET $${idx + 1}`,
+        [...params, limit, offset]
+      );
+
+      const statsRes = await pool.query(`
+        SELECT
+          COUNT(*)::int AS total_logs,
+          COUNT(*) FILTER (WHERE created_at >= CURRENT_DATE)::int AS today_logs,
+          COUNT(DISTINCT user_email)::int AS unique_users
+        FROM audit_logs
+      `);
+
+      const distinctUsersRes = await pool.query(`SELECT DISTINCT user_email FROM audit_logs ORDER BY user_email ASC LIMIT 100`);
+      const distinctActionsRes = await pool.query(`SELECT DISTINCT action FROM audit_logs ORDER BY action ASC LIMIT 100`);
+
+      return res.json({
+        logs: logsRes.rows,
+        total,
+        stats: {
+          totalLogs: statsRes.rows[0]?.total_logs || 0,
+          todayLogs: statsRes.rows[0]?.today_logs || 0,
+          uniqueUsers: statsRes.rows[0]?.unique_users || 0
+        },
+        filters: {
+          users: distinctUsersRes.rows.map((r: any) => r.user_email),
+          actions: distinctActionsRes.rows.map((r: any) => r.action)
+        }
+      });
+    } catch (err) {
+      // Fallback em memória caso o PostgreSQL não esteja ativo no ambiente
+      const filtered = auditLogsFallback.filter((item) => {
+        if (search) {
+          const s = search.toLowerCase();
+          const hit =
+            item.user_email.toLowerCase().includes(s) ||
+            item.action.toLowerCase().includes(s) ||
+            item.details.toLowerCase().includes(s) ||
+            item.entity_type.toLowerCase().includes(s) ||
+            (item.ip_address || '').toLowerCase().includes(s);
+          if (!hit) return false;
+        }
+        if (entityType && entityType !== 'ALL' && item.entity_type !== entityType) return false;
+        if (userEmail && userEmail !== 'ALL' && item.user_email !== userEmail) return false;
+        if (action && action !== 'ALL' && item.action !== action) return false;
+        if (dateFrom && new Date(item.created_at) < new Date(`${dateFrom}T00:00:00`)) return false;
+        if (dateTo && new Date(item.created_at) > new Date(`${dateTo}T23:59:59.999`)) return false;
+        return true;
+      });
+
+      const todayStart = new Date();
+      todayStart.setHours(0, 0, 0, 0);
+
+      return res.json({
+        logs: filtered.slice(offset, offset + limit),
+        total: filtered.length,
+        stats: {
+          totalLogs: auditLogsFallback.length,
+          todayLogs: auditLogsFallback.filter((l) => new Date(l.created_at) >= todayStart).length,
+          uniqueUsers: new Set(auditLogsFallback.map((l) => l.user_email)).size
+        },
+        filters: {
+          users: Array.from(new Set(auditLogsFallback.map((l) => l.user_email))).sort(),
+          actions: Array.from(new Set(auditLogsFallback.map((l) => l.action))).sort()
+        }
+      });
+    }
   });
 
   // Vite middleware for development

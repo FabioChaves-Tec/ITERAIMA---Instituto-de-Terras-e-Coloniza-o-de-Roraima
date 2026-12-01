@@ -56,6 +56,7 @@ import {
   Database,
   Copy,
   Check,
+  Activity,
 } from 'lucide-react';
 import { Toaster, toast } from 'sonner';
 import { motion, AnimatePresence } from 'motion/react';
@@ -63,6 +64,7 @@ import React, { useState, useEffect, FormEvent } from 'react';
 import { api, User, News, TransparencyDocument, Presidencia, Diretoria, GaleriaPresidente, MenuNode, RegularizaStatus } from './api';
 import { AccessibilityPanel } from './components/AccessibilityPanel';
 import { IndicadoresRegulariza } from './components/IndicadoresRegulariza';
+import { AuditLogsPanel } from './components/AuditLogsPanel';
 const AiAssistant = React.lazy(() => import('./components/AiAssistant').then(m => ({ default: m.AiAssistant })));
 
 const IMAGES = {
@@ -290,7 +292,7 @@ export default function App() {
   const [currentPage, setCurrentPage] = useState<'home' | 'news' | 'admin' | 'folder' | 'presidencia' | 'diretorias' | 'galeria' | 'news-detail'>('home');
   const [selectedNews, setSelectedNews] = useState<News | null>(null);
   const [editingNewsId, setEditingNewsId] = useState<number | null>(null);
-  const [adminTab, setAdminTab] = useState<'publish' | 'users' | 'documents' | 'settings' | 'regulariza'>('publish');
+  const [adminTab, setAdminTab] = useState<'publish' | 'users' | 'documents' | 'settings' | 'regulariza' | 'logs'>('publish');
   const [regularizaStatus, setRegularizaStatus] = useState<RegularizaStatus | null>(null);
   const [isLoadingRegularizaStatus, setIsLoadingRegularizaStatus] = useState(false);
   const [simUrbanos, setSimUrbanos] = useState('2840');
@@ -673,6 +675,11 @@ export default function App() {
   };
 
   const handleLogout = async () => {
+    try {
+      await api.logout();
+    } catch {
+      // Ignore network errors during logout
+    }
     localStorage.removeItem('token');
     localStorage.removeItem('user');
     setUser(null);
@@ -2540,11 +2547,11 @@ export default function App() {
 
                 {/* Admin Tabs */}
                 {user && (
-                  <div className="flex gap-2 mb-8 bg-white p-1.5 rounded-2xl shadow-sm border border-primary/5">
+                  <div className="flex flex-wrap gap-2 mb-8 bg-white p-1.5 rounded-2xl shadow-sm border border-primary/5">
                     {(user.role === 'admin' || user.role === 'editor') && (
                       <button 
                         onClick={() => setAdminTab('publish')}
-                        className={`flex-1 flex items-center justify-center gap-2 py-3 rounded-xl font-bold text-xs transition-all ${adminTab === 'publish' ? 'bg-primary text-white shadow-lg shadow-primary/20' : 'text-secondary hover:bg-primary/5'}`}
+                        className={`flex-1 min-w-[110px] flex items-center justify-center gap-2 py-3 px-3 rounded-xl font-bold text-xs transition-all ${adminTab === 'publish' ? 'bg-primary text-white shadow-lg shadow-primary/20' : 'text-secondary hover:bg-primary/5'}`}
                       >
                         <Newspaper className="w-4 h-4" />
                         NOTÍCIAS
@@ -2553,7 +2560,7 @@ export default function App() {
                     {user.role === 'admin' && (
                       <button 
                         onClick={() => setAdminTab('users')}
-                        className={`flex-1 flex items-center justify-center gap-2 py-3 rounded-xl font-bold text-xs transition-all ${adminTab === 'users' ? 'bg-primary text-white shadow-lg shadow-primary/20' : 'text-secondary hover:bg-primary/5'}`}
+                        className={`flex-1 min-w-[110px] flex items-center justify-center gap-2 py-3 px-3 rounded-xl font-bold text-xs transition-all ${adminTab === 'users' ? 'bg-primary text-white shadow-lg shadow-primary/20' : 'text-secondary hover:bg-primary/5'}`}
                       >
                         <UsersRound className="w-4 h-4" />
                         USUÁRIOS
@@ -2567,7 +2574,7 @@ export default function App() {
                     {(user.role === 'admin' || user.role === 'editor') && (
                       <button 
                         onClick={() => setAdminTab('documents')}
-                        className={`flex-1 flex items-center justify-center gap-2 py-3 rounded-xl font-bold text-xs transition-all ${adminTab === 'documents' ? 'bg-primary text-white shadow-lg shadow-primary/20' : 'text-secondary hover:bg-primary/5'}`}
+                        className={`flex-1 min-w-[110px] flex items-center justify-center gap-2 py-3 px-3 rounded-xl font-bold text-xs transition-all ${adminTab === 'documents' ? 'bg-primary text-white shadow-lg shadow-primary/20' : 'text-secondary hover:bg-primary/5'}`}
                       >
                         <Folder className="w-4 h-4" />
                         DOCUMENTOS
@@ -2575,7 +2582,7 @@ export default function App() {
                     )}
                     <button 
                       onClick={() => setAdminTab('settings')}
-                      className={`flex-1 flex items-center justify-center gap-2 py-3 rounded-xl font-bold text-xs transition-all ${adminTab === 'settings' ? 'bg-primary text-white shadow-lg shadow-primary/20' : 'text-secondary hover:bg-primary/5'}`}
+                      className={`flex-1 min-w-[110px] flex items-center justify-center gap-2 py-3 px-3 rounded-xl font-bold text-xs transition-all ${adminTab === 'settings' ? 'bg-primary text-white shadow-lg shadow-primary/20' : 'text-secondary hover:bg-primary/5'}`}
                     >
                       <Settings className="w-4 h-4" />
                       CONFIGURAÇÕES
@@ -2586,10 +2593,19 @@ export default function App() {
                           setAdminTab('regulariza');
                           fetchRegularizaStatus();
                         }}
-                        className={`flex-1 flex items-center justify-center gap-2 py-3 rounded-xl font-bold text-xs transition-all ${adminTab === 'regulariza' ? 'bg-primary text-white shadow-lg shadow-primary/20' : 'text-secondary hover:bg-primary/5'}`}
+                        className={`flex-1 min-w-[110px] flex items-center justify-center gap-2 py-3 px-3 rounded-xl font-bold text-xs transition-all ${adminTab === 'regulariza' ? 'bg-primary text-white shadow-lg shadow-primary/20' : 'text-secondary hover:bg-primary/5'}`}
                       >
                         <ShieldCheck className="w-4 h-4" />
                         REGULARIZA
+                      </button>
+                    )}
+                    {user.role === 'admin' && (
+                      <button 
+                        onClick={() => setAdminTab('logs')}
+                        className={`flex-1 min-w-[110px] flex items-center justify-center gap-2 py-3 px-3 rounded-xl font-bold text-xs transition-all ${adminTab === 'logs' ? 'bg-primary text-white shadow-lg shadow-primary/20' : 'text-secondary hover:bg-primary/5'}`}
+                      >
+                        <Activity className="w-4 h-4" />
+                        LOGS
                       </button>
                     )}
                   </div>
@@ -3951,6 +3967,10 @@ export default function App() {
                       </div>
                     )}
                   </div>
+                )}
+
+                {adminTab === 'logs' && user?.role === 'admin' && (
+                  <AuditLogsPanel />
                 )}
               </div>
             )}

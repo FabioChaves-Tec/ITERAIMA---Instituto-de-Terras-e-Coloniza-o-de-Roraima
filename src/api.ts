@@ -84,6 +84,35 @@ export interface RegularizaStatus {
   history: IndicadoresTitulacao[];
 }
 
+export interface AuditLog {
+  id: number;
+  user_id: number | null;
+  user_email: string;
+  user_role: string | null;
+  action: string;
+  entity_type: string;
+  entity_id: string | null;
+  details: string;
+  metadata: Record<string, any> | null;
+  ip_address: string | null;
+  user_agent: string | null;
+  created_at: string;
+}
+
+export interface AuditLogsResponse {
+  logs: AuditLog[];
+  total: number;
+  stats: {
+    totalLogs: number;
+    todayLogs: number;
+    uniqueUsers: number;
+  };
+  filters: {
+    users: string[];
+    actions: string[];
+  };
+}
+
 const getHeaders = () => {
   const token = localStorage.getItem('token');
   return {
@@ -103,6 +132,15 @@ export const api = {
       const error = await res.json();
       throw new Error(error.message || 'Erro ao realizar login');
     }
+    return res.json();
+  },
+
+  async logout() {
+    const res = await fetch(`${API_URL}/api/logout`, {
+      method: 'POST',
+      headers: getHeaders()
+    });
+    if (!res.ok) return null;
     return res.json();
   },
 
@@ -395,6 +433,34 @@ export const api = {
       body: JSON.stringify(data || {})
     });
     if (!res.ok) throw new Error('Erro ao simular envio do REGULARIZA');
+    return res.json();
+  },
+
+  async getAuditLogs(params?: {
+    search?: string;
+    entityType?: string;
+    userEmail?: string;
+    action?: string;
+    dateFrom?: string;
+    dateTo?: string;
+    limit?: number;
+    offset?: number;
+  }): Promise<AuditLogsResponse> {
+    const qs = new URLSearchParams();
+    if (params?.search) qs.set('search', params.search);
+    if (params?.entityType && params.entityType !== 'ALL') qs.set('entityType', params.entityType);
+    if (params?.userEmail && params.userEmail !== 'ALL') qs.set('userEmail', params.userEmail);
+    if (params?.action && params.action !== 'ALL') qs.set('action', params.action);
+    if (params?.dateFrom) qs.set('dateFrom', params.dateFrom);
+    if (params?.dateTo) qs.set('dateTo', params.dateTo);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    if (params?.offset) qs.set('offset', String(params.offset));
+
+    const query = qs.toString();
+    const res = await fetch(`${API_URL}/api/admin/logs${query ? `?${query}` : ''}`, {
+      headers: getHeaders()
+    });
+    if (!res.ok) throw new Error('Erro ao buscar logs de auditoria');
     return res.json();
   }
 };
